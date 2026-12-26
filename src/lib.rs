@@ -226,6 +226,28 @@ fn parse_fill_value(dtype: &PyDType, bytes: &[u8]) -> core::FillValue {
     }
 }
 
+/// Map parser errors: malformed data becomes ValueError, I/O failures IOError.
+fn io_err_to_py(e: std::io::Error) -> PyErr {
+    match e.kind() {
+        std::io::ErrorKind::InvalidData => {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e}"))
+        }
+        std::io::ErrorKind::NotFound => {
+            PyErr::new::<pyo3::exceptions::PyFileNotFoundError, _>(format!("{e}"))
+        }
+        _ => PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e}")),
+    }
+}
+
+fn check_chunk_size(chunk_size: Option<usize>) -> PyResult<()> {
+    if chunk_size == Some(0) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "chunk_size must be at least 1",
+        ));
+    }
+    Ok(())
+}
+
 #[pyclass(name = "FwfParser")]
 pub struct PyFwfParser {
     inner: core::FwfParser,
@@ -234,13 +256,15 @@ pub struct PyFwfParser {
 #[pymethods]
 impl PyFwfParser {
     #[new]
-    #[pyo3(signature = (specs, line_length, parallel=None, chunk_size=None))]
+    #[pyo3(signature = (specs, line_length, parallel=None, chunk_size=None, newline=None))]
     pub fn new(
         specs: Vec<PyFieldSpec>,
         line_length: usize,
         parallel: Option<bool>,
         chunk_size: Option<usize>,
-    ) -> Self {
+        newline: Option<Vec<u8>>,
+    ) -> PyResult<Self> {
+        check_chunk_size(chunk_size)?;
         let core_specs = specs
             .into_iter()
             .map(|s| {
@@ -261,6 +285,7 @@ impl PyFwfParser {
             })
             .collect();
         let mut inner = core::FwfParser::new(core_specs, line_length);
+        inner.newline = newline.filter(|n| !n.is_empty());
         if let Some(p) = parallel {
             inner.parallelism = if p {
                 core::Par::Fixed(0)
@@ -272,12 +297,19 @@ impl PyFwfParser {
             inner.chunk_size = c;
             inner.user_chunk_size = true;
         }
-        Self { inner }
+        Ok(Self { inner })
     }
 
-    pub fn set_chunk_size(&mut self, chunk_size: usize) {
+    pub fn set_chunk_size(&mut self, chunk_size: usize) -> PyResult<()> {
+        check_chunk_size(Some(chunk_size))?;
         self.inner.chunk_size = chunk_size;
         self.inner.user_chunk_size = true;
+        Ok(())
+    }
+
+    /// A zero-row Arrow batch with the exact schema this parser produces.
+    pub fn empty_batch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        record_batch_to_capsule(py, self.inner.empty_batch())
     }
 
     #[staticmethod]
@@ -311,7 +343,7 @@ impl PyFwfParser {
     }
 
     pub fn parse<'py>(&self, py: Python<'py>, data: &[u8]) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        let batches = py.detach(|| self.inner.parse(data));
+        let batches = py.detach(|| self.inner.parse(data)).map_err(io_err_to_py)?;
         let mut py_batches = Vec::with_capacity(batches.len());
         for batch in batches {
             py_batches.push(record_batch_to_capsule(py, batch)?);
@@ -326,7 +358,7 @@ impl PyFwfParser {
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let batches = py
             .detach(|| self.inner.parse_path(path))
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e}")))?;
+            .map_err(io_err_to_py)?;
         let mut py_batches = Vec::with_capacity(batches.len());
         for batch in batches {
             py_batches.push(record_batch_to_capsule(py, batch)?);
@@ -343,7 +375,8 @@ pub struct PyFwfReader {
 #[pymethods]
 impl PyFwfReader {
     #[new]
-    #[pyo3(signature = (path, specs, line_length, parallel=None, chunk_size=None, max_rows=None))]
+    #[pyo3(signature = (path, specs, line_length, parallel=None, chunk_size=None, max_rows=None, newline=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: &str,
         specs: Vec<PyFieldSpec>,
@@ -351,7 +384,9 @@ impl PyFwfReader {
         parallel: Option<bool>,
         chunk_size: Option<usize>,
         max_rows: Option<usize>,
+        newline: Option<Vec<u8>>,
     ) -> PyResult<Self> {
+        check_chunk_size(chunk_size)?;
         let core_specs = specs
             .into_iter()
             .map(|s| {
@@ -371,14 +406,16 @@ impl PyFwfReader {
                 }
             })
             .collect();
-        let inner =
-            core::FwfReader::new(path, core_specs, line_length, parallel, chunk_size, max_rows)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e}")))?;
+        let newline = newline.filter(|n| !n.is_empty());
+        let inner = core::FwfReader::new(
+            path, core_specs, line_length, parallel, chunk_size, max_rows, newline,
+        )
+        .map_err(io_err_to_py)?;
         Ok(Self { inner })
     }
 
     pub fn next_burst<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        let batches = py.detach(|| self.inner.next_burst());
+        let batches = py.detach(|| self.inner.next_burst()).map_err(io_err_to_py)?;
         let mut py_batches = Vec::with_capacity(batches.len());
         for batch in batches {
             py_batches.push(record_batch_to_capsule(py, batch)?);
