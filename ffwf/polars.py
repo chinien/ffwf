@@ -7,7 +7,16 @@ import polars as pl
 import polars.selectors as cs
 from polars.io.plugins import register_io_source
 
-from . import ArrowCapsule, DType, FieldSpec, FwfParser, FwfReader, PyFieldSpec
+from . import (
+    ArrowCapsule,
+    DType,
+    FieldSpec,
+    FwfParser,
+    FwfReader,
+    PyFieldSpec,
+    _check_read_args,
+    _newline_bytes,
+)
 
 __all__ = [
     "read_fwf_pl",
@@ -33,6 +42,7 @@ class FwfSource:
         line_length: int,
         chunk_size: int | None,
         parallel: bool = True,
+        newline: bytes = b"\n",
     ):
         """
         Initialize the FWF source.
@@ -55,6 +65,7 @@ class FwfSource:
         self.line_length = line_length
         self.chunk_size = chunk_size
         self.parallel = parallel
+        self.newline = newline
 
     def __call__(
         self,
@@ -108,6 +119,7 @@ class FwfSource:
             parallel=self.parallel,
             chunk_size=self.chunk_size if self.chunk_size is not None else batch_size,
             max_rows=n_rows,
+            newline=self.newline,
         )
 
         while True:
@@ -183,9 +195,14 @@ def read_fwf_pl(
         The total length of each line in bytes (including newline). If None, it is
         automatically detected.
     newline : str | bytes, default "\\n"
-        The newline character(s) used in the file.
+        The newline character(s) used in the file. Every line is checked to end
+        with it, and a ValueError names the first line that does not (a short or
+        long line). Pass ``""`` with an explicit ``line_length`` for files whose
+        records have no separator. A final line without a trailing newline is
+        read normally.
     chunk_size : int | None, optional
-        The number of rows to parse per batch. If None, it's inferred by the core parser.
+        The number of rows to parse per batch (at least 1). If None, it's inferred
+        by the core parser.
     parallel : bool, default True
         Whether to use multi-threaded parsing in the Rust core.
 
@@ -202,10 +219,12 @@ def read_fwf_pl(
     """
     import os
 
-    if os.path.exists(path) and os.path.getsize(path) == 0:
+    _check_read_args(path, chunk_size)
+    newline_bytes = _newline_bytes(newline)
+
+    if os.path.getsize(path) == 0:
         return pl.DataFrame(schema={s.name: _dtype_to_pl(s.dtype) for s in specs})
 
-    newline_bytes = newline if isinstance(newline, bytes) else newline.encode("utf-8")
     if line_length is not None:
         actual_stride = line_length
     else:
@@ -226,6 +245,7 @@ def read_fwf_pl(
         actual_stride,
         parallel=parallel,
         chunk_size=chunk_size,
+        newline=newline_bytes,
     )
 
     # _parse_path handles the mmap and multi-threading internally in one go
@@ -260,9 +280,14 @@ def scan_fwf_pl(
         The total length of each line in bytes (including newline). If None, it is
         automatically detected.
     newline : str | bytes, default "\\n"
-        The newline character(s) used in the file.
+        The newline character(s) used in the file. Every line is checked to end
+        with it, and a ValueError names the first line that does not (a short or
+        long line). Pass ``""`` with an explicit ``line_length`` for files whose
+        records have no separator. A final line without a trailing newline is
+        read normally.
     chunk_size : int | None, optional
-        The number of rows to parse per batch. If None, it's inferred by the core parser.
+        The number of rows to parse per batch (at least 1). If None, it's inferred
+        by the core parser.
     parallel : bool, default True
         Whether to use multi-threaded parsing in the Rust core.
 
@@ -280,10 +305,11 @@ def scan_fwf_pl(
     """
     import os
 
-    newline_bytes = newline if isinstance(newline, bytes) else newline.encode("utf-8")
+    _check_read_args(path, chunk_size)
+    newline_bytes = _newline_bytes(newline)
     schema = pl.Schema({s.name: _dtype_to_pl(s.dtype) for s in specs})
 
-    if os.path.exists(path) and os.path.getsize(path) == 0:
+    if os.path.getsize(path) == 0:
         if line_length is None:
             line_length = (
                 max((s.offset + s.length for s in specs), default=1)
@@ -301,7 +327,7 @@ def scan_fwf_pl(
             )
 
     return register_io_source(
-        io_source=FwfSource(path, specs, line_length, chunk_size, parallel),
+        io_source=FwfSource(path, specs, line_length, chunk_size, parallel, newline_bytes),
         schema=schema,
     )
 

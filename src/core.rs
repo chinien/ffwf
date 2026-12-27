@@ -113,6 +113,14 @@ pub struct FwfParser {
     pub chunk_size: usize,
     pub user_chunk_size: bool,
     pub parallelism: Par,
+    /// Record separator expected at the end of every line. When set, every
+    /// record is checked for it, so short or long lines are reported instead
+    /// of silently misaligning all following rows.
+    pub newline: Option<Vec<u8>>,
+}
+
+fn invalid_data(msg: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
 impl FwfParser {
@@ -132,6 +140,7 @@ impl FwfParser {
             chunk_size,
             user_chunk_size: false,
             parallelism: Par::Fixed(0),
+            newline: None,
         }
     }
 
@@ -196,15 +205,144 @@ impl FwfParser {
     pub fn parse_path(&self, path: &str) -> std::io::Result<Vec<RecordBatch>> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
-        Ok(self.parse(&mmap))
+        self.parse(&mmap)
     }
 
-    pub fn parse(&self, data: &[u8]) -> Vec<RecordBatch> {
+    /// A zero-row batch carrying the exact schema produced by this parser.
+    pub fn empty_batch(&self) -> RecordBatch {
+        self.parse_batch(&[])
+    }
+
+    fn max_field_end(&self) -> usize {
+        self.specs.iter().map(|s| s.offset + s.length).max().unwrap_or(0)
+    }
+
+    /// Check that every complete record ends with the newline separator.
+    fn validate_separators(&self, aligned: &[u8], row_base: usize) -> std::io::Result<()> {
+        let Some(nl) = self.newline.as_deref() else {
+            return Ok(());
+        };
+        if nl.is_empty() || nl.len() > self.line_length {
+            return Ok(());
+        }
+        let ll = self.line_length;
+        let sep_start = ll - nl.len();
+        // Check blocks of rows in parallel with a tight inner loop; a per-row
+        // parallel task costs more than the comparison itself.
+        const BLOCK_ROWS: usize = 16 * 1024;
+        let check_block = |(bi, block): (usize, &[u8])| -> Option<usize> {
+            let base = bi * BLOCK_ROWS;
+            if nl.len() == 1 {
+                let c = nl[0];
+                let mut pos = sep_start;
+                let mut r = 0;
+                while pos < block.len() {
+                    if unsafe { *block.get_unchecked(pos) } != c {
+                        return Some(base + r);
+                    }
+                    pos += ll;
+                    r += 1;
+                }
+                None
+            } else {
+                block
+                    .chunks_exact(ll)
+                    .position(|row| &row[sep_start..] != nl)
+                    .map(|r| base + r)
+            }
+        };
+        let bad = match self.parallelism {
+            Par::Seq => aligned
+                .chunks(BLOCK_ROWS * ll)
+                .enumerate()
+                .find_map(check_block),
+            Par::Fixed(_) => aligned
+                .par_chunks(BLOCK_ROWS * ll)
+                .enumerate()
+                .filter_map(check_block)
+                .min(),
+        };
+        match bad {
+            None => Ok(()),
+            Some(r) => Err(invalid_data(format!(
+                "Line {} does not end with the newline separator at byte {} \
+                 (line length {}). The file probably has a short or long line at or before \
+                 this line.",
+                row_base + r + 1,
+                sep_start,
+                ll
+            ))),
+        }
+    }
+
+    /// Handle bytes after the last complete record. Returns an extra 1-row
+    /// batch when they form a final record without its trailing newline.
+    fn parse_trailing(
+        &self,
+        tail: &[u8],
+        row_index: usize,
+    ) -> std::io::Result<Option<RecordBatch>> {
+        if tail.is_empty() {
+            return Ok(None);
+        }
+        let (complete_len, fill): (usize, &[u8]) = match self.newline.as_deref() {
+            Some(nl) if !nl.is_empty() && nl.len() <= self.line_length => {
+                (self.line_length - nl.len(), nl)
+            }
+            _ => (self.max_field_end().max(1), b" "),
+        };
+        if tail.len() >= complete_len {
+            // Final record missing (part of) its newline: pad it to a full record.
+            let mut buf = Vec::with_capacity(self.line_length);
+            buf.extend_from_slice(tail);
+            let mut i = 0;
+            while buf.len() < self.line_length {
+                buf.push(fill[i % fill.len()]);
+                i += 1;
+            }
+            if let Some(nl) = self.newline.as_deref()
+                && !nl.is_empty()
+                && nl.len() <= self.line_length
+            {
+                let sep_start = self.line_length - nl.len();
+                buf[sep_start..].copy_from_slice(nl);
+            }
+            return Ok(Some(self.parse_batch(&buf)));
+        }
+        if tail.iter().all(|b| WHITESPACE_LUT[*b as usize] == 1) {
+            // Trailing blank line(s) or stray whitespace: nothing to parse.
+            return Ok(None);
+        }
+        Err(invalid_data(format!(
+            "Line {} is incomplete: {} trailing bytes, expected at least {} (line length {}).",
+            row_index + 1,
+            tail.len(),
+            complete_len,
+            self.line_length
+        )))
+    }
+
+    pub fn parse(&self, data: &[u8]) -> std::io::Result<Vec<RecordBatch>> {
+        self.parse_from(data, 0)
+    }
+
+    /// Parse `data`, numbering records from `row_base` in error messages.
+    /// Bytes after the last full record are treated as the end of the file.
+    pub fn parse_from(&self, data: &[u8], row_base: usize) -> std::io::Result<Vec<RecordBatch>> {
         let total_rows = data.len() / self.line_length;
+        let aligned_len = total_rows * self.line_length;
+        self.validate_separators(&data[..aligned_len], row_base)?;
+        let trailing = self.parse_trailing(&data[aligned_len..], row_base + total_rows)?;
+        let mut batches = self.parse_aligned(&data[..aligned_len]);
+        batches.extend(trailing);
+        Ok(batches)
+    }
+
+    fn parse_aligned(&self, aligned_data: &[u8]) -> Vec<RecordBatch> {
+        let total_rows = aligned_data.len() / self.line_length;
         if total_rows == 0 {
             return vec![];
         }
-        let aligned_data = &data[..total_rows * self.line_length];
 
         match self.parallelism {
             Par::Seq => {
@@ -578,8 +716,15 @@ fn parse_primitive_tile<N>(
     let null_bitmap = &mut acc.null_bitmap;
     let len = spec.length;
     let mut pos = start_row * line_length + spec.offset;
+    // A digit used as padding (e.g. zero-filled numbers) must not be trimmed:
+    // stripping '0' would turn "00000" into "" and "12300" into "123".
+    // Leading zeros already parse correctly, so fall back to whitespace trimming.
+    let padding = match spec.padding {
+        Some(p) if p.is_ascii_digit() => None,
+        p => p,
+    };
 
-    match (fill, spec.padding) {
+    match (fill, padding) {
         (Some(fill_val), None | Some(b' ')) => {
             for row_idx in start_row..end_row {
                 let raw = unsafe { data.get_unchecked(pos..pos + len) };
@@ -801,10 +946,12 @@ impl FwfReader {
         parallel: Option<bool>,
         chunk_size: Option<usize>,
         max_rows: Option<usize>,
+        newline: Option<Vec<u8>>,
     ) -> std::io::Result<Self> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         let mut parser = FwfParser::new(specs, line_length);
+        parser.newline = newline;
 
         let mut burst = 1;
         if let Some(p) = parallel {
@@ -817,7 +964,7 @@ impl FwfReader {
         }
 
         if let Some(c) = chunk_size {
-            parser.chunk_size = c;
+            parser.chunk_size = c.max(1);
             parser.user_chunk_size = true;
         }
 
@@ -835,25 +982,34 @@ impl FwfReader {
         })
     }
 
-    pub fn next_burst(&mut self) -> Vec<RecordBatch> {
+    pub fn next_burst(&mut self) -> std::io::Result<Vec<RecordBatch>> {
         if self.offset >= self.end_limit {
-            return vec![];
+            return Ok(vec![]);
         }
 
-        let batch_bytes = self.parser.chunk_size * self.parser.line_length;
+        let ll = self.parser.line_length;
+        let batch_bytes = self.parser.chunk_size.max(1) * ll;
         let burst_bytes = batch_bytes * self.burst_size;
 
         let end = (self.offset + burst_bytes).min(self.end_limit);
 
-        let actual_end =
-            self.offset + ((end - self.offset) / self.parser.line_length) * self.parser.line_length;
+        // The last burst also takes any bytes after the final full record, so a
+        // final line without its newline is parsed (or reported) like eager reads.
+        let actual_end = if end == self.end_limit {
+            end
+        } else {
+            self.offset + ((end - self.offset) / ll) * ll
+        };
 
         if actual_end <= self.offset {
-            return vec![];
+            return Ok(vec![]);
         }
 
-        let batches = self.parser.parse(&self.mmap[self.offset..actual_end]);
+        let row_base = self.offset / ll;
+        let batches = self
+            .parser
+            .parse_from(&self.mmap[self.offset..actual_end], row_base)?;
         self.offset = actual_end;
-        batches
+        Ok(batches)
     }
 }

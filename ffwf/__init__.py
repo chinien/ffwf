@@ -140,6 +140,31 @@ class ArrowCapsule:
         return self.schema_capsule, self.array_capsule
 
 
+def _check_read_args(path: str, chunk_size: int | None) -> None:
+    """
+    Shared argument checks for the readers.
+
+    Raises FileNotFoundError for a missing path (rather than silently returning
+    an empty result) and ValueError for a chunk_size below 1.
+    """
+    import os
+
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"No such file: {path!r}")
+    if chunk_size is not None and chunk_size < 1:
+        raise ValueError(f"chunk_size must be at least 1, got {chunk_size}")
+
+
+def _newline_bytes(newline: str | bytes) -> bytes:
+    return newline if isinstance(newline, bytes) else newline.encode("utf-8")
+
+
+def _empty_parser(specs: Sequence[PyFieldSpec], newline_bytes: bytes) -> FwfParser:
+    """A parser used only to produce a zero-row batch with the real schema."""
+    stride = max((s.offset + s.length for s in specs), default=1) + len(newline_bytes)
+    return FwfParser(list(specs), max(stride, 1))
+
+
 def read_fwf_arrow(
     path: str,
     specs: Sequence[PyFieldSpec],
@@ -161,54 +186,46 @@ def read_fwf_arrow(
         The total length of each line in bytes (including newline). If None, it is
         automatically detected.
     newline : str | bytes, default "\\n"
-        The newline character(s) used in the file.
+        The newline character(s) used in the file. Every line is checked to end
+        with it, and a ValueError names the first line that does not (a short or
+        long line). Pass ``""`` with an explicit ``line_length`` for files whose
+        records have no separator. A final line without a trailing newline is
+        read normally.
     chunk_size : int | None, optional
-        The number of rows to parse per batch. If None, it's inferred by the core parser.
+        The number of rows to parse per batch (at least 1). If None, it's inferred
+        by the core parser.
     parallel : bool, default True
         Whether to use multi-threaded parsing in the Rust core.
 
     Returns
     -------
     pa.Table
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``path`` does not exist.
+    ValueError
+        If a spec exceeds the line length, or a line is malformed.
         A PyArrow Table containing the parsed data.
     """
 
-    # DType to arrow mapping helper
-    import pyarrow as pa
-
-    def _dt_to_pa(dt):
-        if dt == DType.I8:
-            return pa.int8()
-        if dt == DType.I16:
-            return pa.int16()
-        if dt == DType.I32:
-            return pa.int32()
-        if dt == DType.I64:
-            return pa.int64()
-        if dt == DType.U8:
-            return pa.uint8()
-        if dt == DType.U16:
-            return pa.uint16()
-        if dt == DType.U32:
-            return pa.uint32()
-        if dt == DType.U64:
-            return pa.uint64()
-        if dt == DType.F32:
-            return pa.float32()
-        if dt == DType.F64:
-            return pa.float64()
-        if dt == DType.String:
-            return pa.utf8()
-        return pa.null()
-
-    # Handle empty file
     import os
 
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-        schema = pa.schema([(s.name, _dt_to_pa(s.dtype)) for s in specs])
-        return pa.Table.from_batches([], schema=schema)
+    import pyarrow as pa
 
-    newline_bytes = newline if isinstance(newline, bytes) else newline.encode("utf-8")
+    _check_read_args(path, chunk_size)
+    newline_bytes = _newline_bytes(newline)
+
+    def _empty_table() -> pa.Table:
+        # Built by the Rust parser so the schema (e.g. string_view) matches
+        # tables read from non-empty files.
+        empty = pa.record_batch(ArrowCapsule(_empty_parser(specs, newline_bytes).empty_batch()))
+        return pa.Table.from_batches([empty])
+
+    if os.path.getsize(path) == 0:
+        return _empty_table()
+
     if line_length is not None:
         actual_stride = line_length
     else:
@@ -228,13 +245,13 @@ def read_fwf_arrow(
         actual_stride,
         parallel=parallel,
         chunk_size=chunk_size,
+        newline=newline_bytes,
     )
 
     capsule_tuples = parser._parse_path(path)
 
     if not capsule_tuples:
-        schema = pa.schema([(s.name, _dt_to_pa(s.dtype)) for s in specs])
-        return pa.Table.from_batches([], schema=schema)
+        return _empty_table()
 
     batches = [pa.record_batch(ArrowCapsule(c)) for c in capsule_tuples]
     return pa.Table.from_batches(batches)
